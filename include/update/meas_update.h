@@ -3,37 +3,17 @@
 
 #include <stdbool.h>
 #include "ekf_types.h"
+#include "ekf_predict.h"
 
-/* ============================================================================
- * Role 2: Scalar Measurement Update & Delayed-Aiding Module
- * - Preserves the original 7-state Direct EKF Bierman & Ring-Buffer API
- * - Provides ICD-aligned 15-state ES-EKF error injection & reset helper
+/* [UPDATE 2026-12-28 20:03 WIB]
+ * Role 2: 15-State ES-EKF Scalar Measurement Update & Delayed-Aiding Module
+ * - ICD-aligned 15-state error injection & reset (Hamilton product + Newton-Raphson)
+ * - 15-DOF delayed GNSS circular rewind/replay buffer
+ * - 3-axis Magnetometer Jacobian update, GNSS Position & Velocity with lever-arm
  * ============================================================================ */
 
-
-//temporarily kept for 7-state direct EKF
-#define STATE_DIM 7
 #define MAHALANOBIS_THRESH_1DOF 9.0f  /* 3-sigma gate (3^2 = 9.0) for 1D scalar measurement */
-#define BUFFER_CAPACITY 32            /* Circular buffer depth for 100Hz IMU (up to 320 ms) */
-#define EKF15_BUF_CAP 32
-
-typedef enum {
-    CH_GNSS_X = 0,
-    CH_GNSS_Y,
-    CH_GNSS_Z,
-    CH_BARO_Z,
-    CH_MAG_YAW
-} SensorChannel_t;
-
-// typedef struct {
-//     float timestamp_ms;            /* Epoch timestamp of IMU propagation step */
-//     float x[STATE_DIM];             /* Saved state snapshot */
-//     float U[STATE_DIM][STATE_DIM]; /* Saved UD upper-triangular factor */
-//     float D[STATE_DIM];            /* Saved UD diagonal factor */
-//     float ax, ay, az;              /* Saved IMU acceleration input (for replay) */
-//     float wz;                      /* Saved IMU yaw rate input (for replay) */
-//     float dt;                      /* Time step delta_t (e.g., 0.01s for 100Hz) */
-// } HistorySlot_t;
+#define EKF15_BUF_CAP 32              /* Circular buffer depth for 100Hz IMU (up to 320 ms) */
 
 typedef struct {
     float timestamp_ms;
@@ -53,92 +33,81 @@ typedef struct {
     int count;
 } ekf15_delay_buf_t;
 
-
-// typedef struct {
-//     HistorySlot_t slots[BUFFER_CAPACITY];
-//     int head;                      /* Next write index */
-//     int count;                     /* Active stored history slots */
-// } DelayBuffer_t;
-
-/* ---- Original 7-state Direct EKF measurement update functions ------------ */
-
-// void get_observation_model(
-//     const float x[STATE_DIM],
-//     SensorChannel_t channel,
-//     float *h_x,
-//     float H_row[STATE_DIM]
-// );
+/* ---- Angle & Quaternion Helpers ------------------------------------------ */
 
 float wrap_pi(float angle);
 
-// void cov_to_ud(
-//     const float P_in[STATE_DIM][STATE_DIM],
-//     float U[STATE_DIM][STATE_DIM],
-//     float D[STATE_DIM]
-// );
+/* Extract yaw [rad] from Hamilton scalar-first quaternion [qw, qx, qy, qz]. */
+float quat_to_yaw(const ekf_scalar_t q[4]);
 
-// void ud_to_cov(
-//     const float U[STATE_DIM][STATE_DIM],
-//     const float D[STATE_DIM],
-//     float P_out[STATE_DIM][STATE_DIM]
-// );
+/* ---- ICD 15-State ES-EKF Error Injection & Reset (Role 2, ICD item 3) ---- */
 
-// bool update_scalar_bierman(
-//     float x[STATE_DIM],
-//     float U[STATE_DIM][STATE_DIM],
-//     float D[STATE_DIM],
-//     float z_meas,
-//     float R_var,
-//     SensorChannel_t channel,
-//     bool data_valid,
-//     float gate_threshold,
-//     float *nis_out
-// );
-
-// void buffer_init(DelayBuffer_t *buf);
-
-// void buffer_push(
-//     DelayBuffer_t *buf,
-//     float timestamp_ms,
-//     const float x[STATE_DIM],
-//     const float U[STATE_DIM][STATE_DIM],
-//     const float D[STATE_DIM],
-//     float ax, float ay, float az, float wz, float dt
-// );
-
-// void propagate_imu_step(
-//     float x[STATE_DIM],
-//     float U[STATE_DIM][STATE_DIM],
-//     float D[STATE_DIM],
-//     float ax, float ay, float az, float wz, float dt
-// );
-
-// bool apply_delayed_gnss_update(
-//     DelayBuffer_t *buf,
-//     float x_current[STATE_DIM],
-//     float U_current[STATE_DIM][STATE_DIM],
-//     float D_current[STATE_DIM],
-//     float meas_timestamp_ms,
-//     float gnss_x, float gnss_y, float gnss_z,
-//     float R_gnss_xy, float R_gnss_z,
-//     bool data_valid,
-//     float *nis_x_out
-// );
-
-/* ---- ICD 15-state ES-EKF Error Injection & Reset (Role 2, ICD item 3) ---- */
-
-/* Injects error state dx[15] into nominal state x_nom[16]:
- *   p  += dp
- *   v  += dv
- *   q  = normalize(q (x) [1, 0.5*dth])
- *   ba += dba
- *   bg += dbg
- * and resets dx[0..14] = 0. */
+/* [UPDATE 2026-12-28 20:03 WIB]
+ * Injects error state dx[15] into nominal state x_nom[16]:
+ *   p  += dp,  v += dv,  ba += dba,  bg += dbg
+ *   q   = normalize(q (x) [1, 0.5*dth]) via 2-iter Newton-Raphson (no sqrtf)
+ * Falls back to identity quaternion [1,0,0,0] on degenerate norm, then resets
+ * dx[0..14] = 0. */
 void ekf_inject_and_reset(es_ekf_t *ekf);
 
-static void ekf15_buf_init(ekf15_delay_buf_t *buf);
+/* ---- ICD 15-State Sensor Observation Updates (Role 2 -> Role 3 Bridge) --- */
 
-static void ekf15_buf_push(
+/* [UPDATE 2026-12-28 20:03 WIB] 3-Axis Magnetometer update (ICD Role 2 item 2D).
+ * Timestamp note: evaluated at current IMU/mag epoch using x_nom.q(t_mag).
+ * Model (Body FRD): h_mag(x) = R(q)^T * m_ref_ned
+ * Jacobian (3x15):  H_mag    = [ 0_3, 0_3, [R(q)^T * m_ref_ned]_x, 0_3, 0_3 ]
+ * z_mag_b & m_ref_ned must share consistent units (e.g. unit vectors or uT).
+ * Calls ekf_inject_and_reset() once if any axis passes Mahalanobis gating. */
+bool ekf_update_mag_3axis(
+    es_ekf_t *ekf,
+    const ekf_scalar_t z_mag_b[3],
+    const ekf_scalar_t m_ref_ned[3],
+    const ekf_scalar_t R_mag[3],
+    ekf_scalar_t gate_thresh,
+    float nis_out[3]
+);
+
+/* [UPDATE 2026-12-28 20:03 WIB] GNSS Position update with lever-arm correction.
+ * Timestamp note: must be evaluated at the GNSS measurement timestamp (t_meas);
+ * for delayed GNSS (100-200 ms), rewind ekf state to t_meas first so x_nom.p
+ * and x_nom.q correspond to t_meas before replaying IMU forward to present.
+ * Model (NED):     h_pos(x) = p + R(q) * lever_arm_b
+ * Jacobian (3x15): H_pos    = [ I_3, 0_3, -R(q) * [lever_arm_b]_x, 0_3, 0_3 ]
+ * If lever_arm_b == NULL or [0,0,0], uses fast sparse Bierman update.
+ * Set do_inject_reset = false when chaining Pos + Vel in one GNSS epoch. */
+bool ekf_update_gnss_pos_lever(
+    es_ekf_t *ekf,
+    const ekf_scalar_t z_pos_ned[3],
+    const ekf_scalar_t lever_arm_b[3],
+    const ekf_scalar_t R_pos[3],
+    ekf_scalar_t gate_thresh,
+    bool do_inject_reset,
+    float nis_out[3]
+);
+
+/* [UPDATE 2026-12-28 20:03 WIB] GNSS Velocity update with lever-arm correction.
+ * Timestamp note: must be evaluated at the GNSS measurement timestamp (t_meas)
+ * using gyr_body(t_meas) from that same epoch (w_unb = gyr_body - x_nom.bg).
+ * Model (NED):     h_vel(x) = v + R(q) * (w_unb x lever_arm_b)
+ * Jacobian (3x15): H_vel    = [ 0_3, I_3, -R(q)*[w_unb x l^b]_x, 0_3, +R(q)*[l^b]_x ]
+ * If lever_arm_b == NULL or [0,0,0], uses fast sparse Bierman update.
+ * Set do_inject_reset = true when standalone or as final channel of Pos+Vel. */
+bool ekf_update_gnss_vel_lever(
+    es_ekf_t *ekf,
+    const ekf_scalar_t z_vel_ned[3],
+    const ekf_scalar_t gyr_body[3],
+    const ekf_scalar_t lever_arm_b[3],
+    const ekf_scalar_t R_vel[3],
+    ekf_scalar_t gate_thresh,
+    bool do_inject_reset,
+    float nis_out[3]
+);
+
+/* ---- 15-DOF Delayed-Aiding Ring Buffer & Pipeline Step ------------------- */
+
+void ekf15_buf_init(ekf15_delay_buf_t *buf);
+
+void ekf15_buf_push(
     ekf15_delay_buf_t *buf,
     float timestamp_ms,
     const es_ekf_t *ekf,
@@ -148,20 +117,17 @@ static void ekf15_buf_push(
     int mag_valid, float mag_yaw
 );
 
-/* Extract yaw [rad] from Hamilton scalar-first quaternion [qw, qx, qy, qz]. */
-static float quat_to_yaw(const ekf_scalar_t q[4]);
-
-// bool apply_delayed_gnss_update(
-//     DelayBuffer_t *buf,
-//     float x_current[STATE_DIM],
-//     float U_current[STATE_DIM][STATE_DIM],
-//     float D_current[STATE_DIM],
-//     float meas_timestamp_ms,
-//     float gnss_x, float gnss_y, float gnss_z,
-//     float R_gnss_xy, float R_gnss_z,
-//     bool data_valid,
-//     float *nis_x_out
-// );
+bool apply_delayed_gnss_15dof(
+    ekf15_delay_buf_t *buf,
+    es_ekf_t *ekf_live,
+    const ekf_noise_t *noise,
+    float meas_ts_ms,
+    float gnss_x, float gnss_y, float gnss_z_enu,
+    float R_gnss_xy, float R_gnss_z,
+    float R_baro, float R_mag,
+    float gate_thresh,
+    float *nis_x_out
+);
 
 void step_predict_and_thornton(
     es_ekf_t *ekf,
