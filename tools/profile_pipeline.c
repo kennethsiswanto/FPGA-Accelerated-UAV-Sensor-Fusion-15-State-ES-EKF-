@@ -39,7 +39,7 @@
 #include "meas_update.h"
 
 #define MAX_CSV_ROWS  4096
-#define EKF15_BUF_CAP 32
+/* [UPDATE 2026-12-28 20:03 WIB] Removed duplicate EKF15_BUF_CAP define (provided by meas_update.h). */
 #define DEFAULT_ITERS 100
 
 /* ---- High-resolution monotonic timer ------------------------------------- */
@@ -132,62 +132,6 @@ static int load_csv(const char *path) {
 }
 
 /* ---- Ring buffer & pipeline helpers (exact mirror of main_pipeline.c) ---- */
-
-typedef struct {
-    float timestamp_ms;
-    es_ekf_t ekf;
-    float ax_enu, ay_enu, az_enu;
-    float wz;
-    float dt;
-    int baro_valid;
-    float baro_z;
-    int mag_valid;
-    float mag_yaw;
-} ekf15_hist_slot_t;
-
-typedef struct {
-    ekf15_hist_slot_t slots[EKF15_BUF_CAP];
-    int head;
-    int count;
-} ekf15_delay_buf_t;
-
-static void ekf15_buf_init(ekf15_delay_buf_t *buf) {
-    buf->head = 0;
-    buf->count = 0;
-}
-
-static void ekf15_buf_push(
-    ekf15_delay_buf_t *buf,
-    float timestamp_ms,
-    const es_ekf_t *ekf,
-    float ax_enu, float ay_enu, float az_enu,
-    float wz, float dt,
-    int baro_valid, float baro_z,
-    int mag_valid, float mag_yaw
-) {
-    ekf15_hist_slot_t *slot = &buf->slots[buf->head];
-    slot->timestamp_ms = timestamp_ms;
-    slot->ekf = *ekf;
-    slot->ax_enu = ax_enu;
-    slot->ay_enu = ay_enu;
-    slot->az_enu = az_enu;
-    slot->wz = wz;
-    slot->dt = dt;
-    slot->baro_valid = baro_valid;
-    slot->baro_z = baro_z;
-    slot->mag_valid = mag_valid;
-    slot->mag_yaw = mag_yaw;
-
-    buf->head = (buf->head + 1) % EKF15_BUF_CAP;
-    if (buf->count < EKF15_BUF_CAP) {
-        buf->count++;
-    }
-}
-
-static float quat_to_yaw(const ekf_scalar_t q[4]) {
-    float w = q[0], x = q[1], y = q[2], z = q[3];
-    return atan2f(2.0f * (w * z + x * y), 1.0f - 2.0f * (y * y + z * z));
-}
 
 static void csv_imu_to_body_ned(
     const ekf_scalar_t q[4],
