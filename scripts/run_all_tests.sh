@@ -23,7 +23,7 @@ done
 echo; echo "### test_predict_main (Role 1 static test)"
 if ! build/bin/test_predict_main static; then echo "*** test_predict_main FAILED"; fail=1; fi
 
-echo; echo "### test_meas_update (Role 2 7-state trajectory test)"
+echo; echo "### test_meas_update (Role 2 15-state unit & trajectory test)"
 if ! build/bin/test_meas_update datasets/flight_input.csv build/test_meas_output.csv; then echo "*** test_meas_update FAILED"; fail=1; fi
 
 echo; echo "### system4_proof (best-configuration dummy-test proof)"
