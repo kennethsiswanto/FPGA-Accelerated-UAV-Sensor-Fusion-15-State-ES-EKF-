@@ -21,36 +21,6 @@
 #include "ekf_algebra_bridge.h"
 #include "meas_update.h"
 
-
-/* Convert world-frame gravity-removed ENU accelerations & yaw rate from
- * flight_input.csv into body-frame specific force & angular rate in NED.
- *   f_ned = [ax_enu, ay_enu, -az_enu - g]
- *   acc_body = R_n^b * f_ned = (R_b^n)^T * f_ned */
-static void csv_imu_to_body_ned(
-    const ekf_scalar_t q[4],
-    float ax_enu, float ay_enu, float az_enu,
-    float wz,
-    ekf_scalar_t acc_body[3],
-    ekf_scalar_t gyr_body[3]
-) {
-    ekf_scalar_t R_b2n[9];
-    ekf_scalar_t f_ned[3];
-
-    ekf_quat_to_rot(q, R_b2n);
-
-    f_ned[0] = (ekf_scalar_t)ax_enu;
-    f_ned[1] = (ekf_scalar_t)ay_enu;
-    f_ned[2] = (ekf_scalar_t)(-az_enu - EKF_GRAVITY);
-
-    acc_body[0] = R_b2n[0] * f_ned[0] + R_b2n[3] * f_ned[1] + R_b2n[6] * f_ned[2];
-    acc_body[1] = R_b2n[1] * f_ned[0] + R_b2n[4] * f_ned[1] + R_b2n[7] * f_ned[2];
-    acc_body[2] = R_b2n[2] * f_ned[0] + R_b2n[5] * f_ned[1] + R_b2n[8] * f_ned[2];
-
-    gyr_body[0] = (ekf_scalar_t)0.0f;
-    gyr_body[1] = (ekf_scalar_t)0.0f;
-    gyr_body[2] = (ekf_scalar_t)wz;
-}
-
 //[UPDATE] Move ekf15_delay_buf and apply_delayed_gnss_15dof to meas_update.c
 
 int main(int argc, char **argv) {
