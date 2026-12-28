@@ -42,9 +42,10 @@ $(BIN)/test_predict_main: tests/unit/test_predict_main.c $(PRED_OBJ) $(HDRS)
 	@mkdir -p $(BIN)
 	$(CC) $(CFLAGS) $< $(PRED_OBJ) -o $@ $(LDLIBS)
 
-$(BIN)/test_meas_update: tests/unit/test_meas_update.c $(UPD_OBJ) $(PRED_OBJ) $(HDRS)
+# [UPDATE 2026-12-28 20:03 WIB] Link ALG_OBJ & S4_OBJ because meas_update.c calls ekf_bridge_*
+$(BIN)/test_meas_update: tests/unit/test_meas_update.c $(UPD_OBJ) $(PRED_OBJ) $(ALG_OBJ) $(S4_OBJ) $(HDRS)
 	@mkdir -p $(BIN)
-	$(CC) $(CFLAGS) $< $(UPD_OBJ) $(PRED_OBJ) -o $@ $(LDLIBS)
+	$(CC) $(CFLAGS) $< $(UPD_OBJ) $(PRED_OBJ) $(ALG_OBJ) $(S4_OBJ) -o $@ $(LDLIBS)
 
 $(BIN)/test_%: tests/unit/test_%.c $(S4_OBJ) tests/unit/test_util.h
 	@mkdir -p $(BIN)

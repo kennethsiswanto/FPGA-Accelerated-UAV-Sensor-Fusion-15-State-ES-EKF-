@@ -38,7 +38,7 @@ target_link_libraries(ekf_algebra s4core)
 
 # Role 2: Scalar measurement update & error injection/reset
 add_library(ekf_update STATIC src/update/meas_update.c)
-target_link_libraries(ekf_update ekf_predict m)
+target_link_libraries(ekf_update ekf_predict ekf_algebra s4core m)
 
 # Integrated End-to-End Pipeline (Role 1 -> Role 3 -> Role 2)
 add_executable(main_pipeline src/main_pipeline.c)
