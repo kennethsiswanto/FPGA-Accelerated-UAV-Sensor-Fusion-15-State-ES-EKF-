@@ -95,3 +95,10 @@ Urutan tahap kanonik: nominal → time update kovariansi → update skalar per k
 Dengan U Q7.11 saturasi hilang tetapi RMSE posisi masih 1,9·10⁻² m (batas 5·10⁻³). Kandidat ada di `tests/proof/system4_proof.c`.
 `EKF_D_MIN = 1,5·10⁻⁵` di System 3 setara 1,5·10⁻⁵/sᵢ² pada domain System 4 (`s4_dmin_normalized`), di atas LSB Q1.23.
 Presisi ICD (dx, U, D 16–24 bit) tidak cukup untuk D: hasil terukur D butuh 32 bit.
+
+## 9. Audit pre-RTL dengan kode tim (Desember 2026)
+
+Kode Role 1–3 dan bridge integrasi disalin ke `third_party/team/` (`SOURCES.md`). `tools/s4_team_audit.c`
+menjalankan pipeline integrasi dengan emulator `ap_fixed` (`src/team/`) dan menghasilkan
+`results/team_audit/`. Ringkasan dan usulan tipe untuk `ekf_types_v2.h`: `docs/ROLE4_AUDIT_PRE_RTL.md`
+dan `include/system4.h` bagian 4. `S3_D_MIN` di `ekf_team_compat.h` diperbarui ke `1e-4` (System_3 v2.1).

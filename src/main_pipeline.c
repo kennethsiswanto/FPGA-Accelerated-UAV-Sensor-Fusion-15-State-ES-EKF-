@@ -1,15 +1,17 @@
-/* main_pipeline.c -- End-to-End 15-State ES-EKF UAV Sensor Fusion Pipeline
+/* main_pipeline.c -- End-to-End 15-State ES-EKF UAV Sensor Fusion Pipeline (v2)
  *
  * Executes the unified multi-role cycle per IMU frame:
- *   1. Coordinate Adapter: flight_input.csv (ENU world-frame, gravity-removed)
- *      -> NED body-frame specific force & angular rate
- *   2. Role 1 (Predict):  ekf_predict() -- nominal state integration + Phi_k + Qd
- *   3. Role 3 (Algebra):  ekf_bridge_thornton_time_update() -- Thornton MWGS UD update
- *   4. Role 3 + Role 2:   ekf_bridge_bierman_scalar_update_sparse() for Barometer,
- *                         Magnetometer Yaw, and 150ms-delayed GNSS (X, Y, Z) with
+ *   1. Input Validation (Role 5): isfinite() check on all CSV sensor channels
+ *   2. Full Soft-Reset / Init (Role 5): ekf_system_reset_init() + automatic initial
+ *      velocity estimation from first 2 frames (p1 - p0)/dt (fallback [0,0,0])
+ *   3. Coordinate Adapter (Role 1): right-handed ENU->NED & FLU->FRD (ekf_frame.h)
+ *   4. Role 1 (Predict):  ekf_predict() -- dt check, quat guard, Phi_k & qd[12]
+ *   5. Role 3 (Algebra):  ekf_bridge_thornton_time_update() -- Thornton MWGS UD
+ *   6. Role 3 + Role 2:   ekf_bridge_bierman_scalar_update_sparse() for Barometer,
+ *                         Magnetometer Yaw, and 150ms-delayed GNSS (E, N, D) with
  *                         circular rewind/replay buffer, followed by
  *                         ekf_inject_and_reset()
- *   5. Output Logging:    datasets/integrated_output.csv (18 columns for evaluate_metrics.py)
+ *   7. Output Logging:    datasets/integrated_output.csv (18 columns for evaluate_metrics.py)
  */
 #include <math.h>
 #include <stdbool.h>
@@ -18,213 +20,77 @@
 
 #include "ekf_types.h"
 #include "ekf_predict.h"
+#include "ekf_frame.h"
 #include "ekf_algebra_bridge.h"
 #include "meas_update.h"
 
-#define EKF15_BUF_CAP 32
-
 typedef struct {
-    float timestamp_ms;
-    es_ekf_t ekf;
-    float ax_enu, ay_enu, az_enu;
-    float wz;
-    float dt;
-    int baro_valid;
-    float baro_z;
-    int mag_valid;
-    float mag_yaw;
-} ekf15_hist_slot_t;
+    float t_ms, dt, ax, ay, az, wz;
+    int baro_valid, mag_valid, gnss_valid;
+    float baro_z, mag_yaw, gnss_ts_ms, gnss_x, gnss_y, gnss_z;
+    float gt_px, gt_py, gt_pz, gt_yaw;
+} csv_frame_t;
 
-typedef struct {
-    ekf15_hist_slot_t slots[EKF15_BUF_CAP];
-    int head;
-    int count;
-} ekf15_delay_buf_t;
-
-static void ekf15_buf_init(ekf15_delay_buf_t *buf) {
-    buf->head = 0;
-    buf->count = 0;
-}
-
-static void ekf15_buf_push(
-    ekf15_delay_buf_t *buf,
-    float timestamp_ms,
-    const es_ekf_t *ekf,
-    float ax_enu, float ay_enu, float az_enu,
-    float wz, float dt,
-    int baro_valid, float baro_z,
-    int mag_valid, float mag_yaw
+static bool parse_and_validate_frame(
+    const char *line,
+    csv_frame_t *out,
+    int *input_rejected,
+    int *sensor_rejected
 ) {
-    ekf15_hist_slot_t *slot = &buf->slots[buf->head];
-    slot->timestamp_ms = timestamp_ms;
-    slot->ekf = *ekf;
-    slot->ax_enu = ax_enu;
-    slot->ay_enu = ay_enu;
-    slot->az_enu = az_enu;
-    slot->wz = wz;
-    slot->dt = dt;
-    slot->baro_valid = baro_valid;
-    slot->baro_z = baro_z;
-    slot->mag_valid = mag_valid;
-    slot->mag_yaw = mag_yaw;
-
-    buf->head = (buf->head + 1) % EKF15_BUF_CAP;
-    if (buf->count < EKF15_BUF_CAP) {
-        buf->count++;
-    }
-}
-
-/* Extract yaw [rad] from Hamilton scalar-first quaternion [qw, qx, qy, qz]. */
-static float quat_to_yaw(const ekf_scalar_t q[4]) {
-    float w = q[0], x = q[1], y = q[2], z = q[3];
-    return atan2f(2.0f * (w * z + x * y), 1.0f - 2.0f * (y * y + z * z));
-}
-
-/* Convert world-frame gravity-removed ENU accelerations & yaw rate from
- * flight_input.csv into body-frame specific force & angular rate in NED.
- *   f_ned = [ax_enu, ay_enu, -az_enu - g]
- *   acc_body = R_n^b * f_ned = (R_b^n)^T * f_ned */
-static void csv_imu_to_body_ned(
-    const ekf_scalar_t q[4],
-    float ax_enu, float ay_enu, float az_enu,
-    float wz,
-    ekf_scalar_t acc_body[3],
-    ekf_scalar_t gyr_body[3]
-) {
-    ekf_scalar_t R_b2n[9];
-    ekf_scalar_t f_ned[3];
-
-    ekf_quat_to_rot(q, R_b2n);
-
-    f_ned[0] = (ekf_scalar_t)ax_enu;
-    f_ned[1] = (ekf_scalar_t)ay_enu;
-    f_ned[2] = (ekf_scalar_t)(-az_enu - EKF_GRAVITY);
-
-    acc_body[0] = R_b2n[0] * f_ned[0] + R_b2n[3] * f_ned[1] + R_b2n[6] * f_ned[2];
-    acc_body[1] = R_b2n[1] * f_ned[0] + R_b2n[4] * f_ned[1] + R_b2n[7] * f_ned[2];
-    acc_body[2] = R_b2n[2] * f_ned[0] + R_b2n[5] * f_ned[1] + R_b2n[8] * f_ned[2];
-
-    gyr_body[0] = (ekf_scalar_t)0.0f;
-    gyr_body[1] = (ekf_scalar_t)0.0f;
-    gyr_body[2] = (ekf_scalar_t)wz;
-}
-
-/* One full time-update cycle: Role 1 (ekf_predict) + Role 3 (Thornton MWGS). */
-static void step_predict_and_thornton(
-    es_ekf_t *ekf,
-    float ax_enu, float ay_enu, float az_enu,
-    float wz, float dt,
-    const ekf_noise_t *noise
-) {
-    ekf_scalar_t acc_body[3], gyr_body[3];
-    ekf_scalar_t R_q[9], a_unb[3], w_unb[3];
-    ekf_phi_t phi;
-    ekf_scalar_t qd[ERR_DIM];
-    int i;
-
-    csv_imu_to_body_ned(ekf->x_nom.q, ax_enu, ay_enu, az_enu, wz, acc_body, gyr_body);
-
-    /* Capture pre-integration dynamics for Role 3 Thornton MWGS */
-    ekf_quat_to_rot(ekf->x_nom.q, R_q);
-    for (i = 0; i < 3; ++i) {
-        a_unb[i] = acc_body[i] - ekf->x_nom.ba[i];
-        w_unb[i] = gyr_body[i] - ekf->x_nom.bg[i];
-    }
-
-    /* Role 1: Nominal state integration, Phi_k, Qd */
-    ekf_predict(ekf, acc_body, gyr_body, (ekf_scalar_t)dt, noise, &phi, qd);
-
-    /* Role 3: Thornton MWGS covariance time update via ICD bridge */
-    ekf_bridge_thornton_time_update(ekf, R_q, a_unb, w_unb, (ekf_scalar_t)dt, qd);
-}
-
-/* Rewind to GNSS timestamp, apply sequential sparse Bierman updates (X, Y, Z),
- * inject error state & reset, and replay stored IMU + Baro + Mag frames to present. */
-static bool apply_delayed_gnss_15dof(
-    ekf15_delay_buf_t *buf,
-    es_ekf_t *ekf_live,
-    const ekf_noise_t *noise,
-    float meas_ts_ms,
-    float gnss_x, float gnss_y, float gnss_z_enu,
-    float R_gnss_xy, float R_gnss_z,
-    float R_baro, float R_mag,
-    float gate_thresh,
-    float *nis_x_out
-) {
-    int best_idx = -1;
-    int steps_back = 0;
-    float min_diff = 1e9f;
-    int k;
-
-    if (nis_x_out) *nis_x_out = -1.0f;
-    if (buf->count == 0) {
+    int parsed = sscanf(
+        line,
+        "%f,%f,%f,%f,%f,%f,%d,%f,%d,%f,%d,%f,%f,%f,%f,%f,%f,%f,%f",
+        &out->t_ms, &out->dt, &out->ax, &out->ay, &out->az, &out->wz,
+        &out->baro_valid, &out->baro_z, &out->mag_valid, &out->mag_yaw,
+        &out->gnss_valid, &out->gnss_ts_ms, &out->gnss_x, &out->gnss_y, &out->gnss_z,
+        &out->gt_px, &out->gt_py, &out->gt_pz, &out->gt_yaw
+    );
+    if (parsed != 19) {
         return false;
     }
 
-    for (k = 0; k < buf->count; ++k) {
-        int idx = (buf->head - 1 - k + EKF15_BUF_CAP) % EKF15_BUF_CAP;
-        float diff = fabsf(buf->slots[idx].timestamp_ms - meas_ts_ms);
-        if (diff < min_diff) {
-            min_diff = diff;
-            best_idx = idx;
-            steps_back = k;
-        }
-    }
-
-    if (best_idx < 0 || min_diff > 20.0f) {
+    /* Role 5 #1: Validate finiteness on all core IMU, timing, and GT channels */
+    if (!isfinite((double)out->t_ms) || !isfinite((double)out->dt) ||
+        !isfinite((double)out->ax)   || !isfinite((double)out->ay) ||
+        !isfinite((double)out->az)   || !isfinite((double)out->wz) ||
+        !isfinite((double)out->gt_px) || !isfinite((double)out->gt_py) ||
+        !isfinite((double)out->gt_pz) || !isfinite((double)out->gt_yaw)) {
+        if (input_rejected) (*input_rejected)++;
         return false;
     }
 
-    es_ekf_t work = buf->slots[best_idx].ekf;
-
-    /* Sequential sparse Bierman updates in NED (pz_ned = -pz_enu) */
-    float y_x = gnss_x - work.x_nom.p[0];
-    float y_y = gnss_y - work.x_nom.p[1];
-    float y_z = (-gnss_z_enu) - work.x_nom.p[2];
-
-    bool ux = ekf_bridge_bierman_scalar_update_sparse(
-        &work, IDX_DP_X, y_x, R_gnss_xy, gate_thresh, nis_x_out
-    );
-    bool uy = ekf_bridge_bierman_scalar_update_sparse(
-        &work, IDX_DP_Y, y_y, R_gnss_xy, gate_thresh, NULL
-    );
-    bool uz = ekf_bridge_bierman_scalar_update_sparse(
-        &work, IDX_DP_Z, y_z, R_gnss_z, gate_thresh, NULL
-    );
-
-    if (!ux && !uy && !uz) {
-        return false;
+    /* Validate optional aiding sensor channels individually before entering filter */
+    if (out->baro_valid == 1 && !isfinite((double)out->baro_z)) {
+        out->baro_valid = 0;
+        if (sensor_rejected) (*sensor_rejected)++;
+    }
+    if (out->mag_valid == 1 && !isfinite((double)out->mag_yaw)) {
+        out->mag_valid = 0;
+        if (sensor_rejected) (*sensor_rejected)++;
+    }
+    if (out->gnss_valid == 1 &&
+        (!isfinite((double)out->gnss_ts_ms) || !isfinite((double)out->gnss_x) ||
+         !isfinite((double)out->gnss_y)     || !isfinite((double)out->gnss_z))) {
+        out->gnss_valid = 0;
+        if (sensor_rejected) (*sensor_rejected)++;
     }
 
-    ekf_inject_and_reset(&work);
-
-    /* Replay stored IMU + fast sensors (Baro, Mag) from best_idx forward to present */
-    for (k = steps_back; k >= 0; --k) {
-        int idx = (buf->head - 1 - k + EKF15_BUF_CAP) % EKF15_BUF_CAP;
-        ekf15_hist_slot_t *slot = &buf->slots[idx];
-
-        slot->ekf = work;
-        step_predict_and_thornton(
-            &work, slot->ax_enu, slot->ay_enu, slot->az_enu, slot->wz, slot->dt, noise
-        );
-        if (slot->baro_valid == 1) {
-            float y_baro = (-slot->baro_z) - work.x_nom.p[2];
-            if (ekf_bridge_bierman_scalar_update_sparse(
-                    &work, IDX_DP_Z, y_baro, R_baro, gate_thresh, NULL)) {
-                ekf_inject_and_reset(&work);
-            }
-        }
-        if (slot->mag_valid == 1) {
-            float y_yaw = wrap_pi(slot->mag_yaw - quat_to_yaw(work.x_nom.q));
-            if (ekf_bridge_bierman_scalar_update_sparse(
-                    &work, IDX_DTH_Z, y_yaw, R_mag, gate_thresh, NULL)) {
-                ekf_inject_and_reset(&work);
-            }
-        }
-    }
-
-    *ekf_live = work;
     return true;
+}
+
+static bool read_next_valid_frame(
+    FILE *fin,
+    csv_frame_t *out,
+    int *input_rejected,
+    int *sensor_rejected
+) {
+    char line[512];
+    while (fgets(line, sizeof(line), fin)) {
+        if (parse_and_validate_frame(line, out, input_rejected, sensor_rejected)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int main(int argc, char **argv) {
@@ -252,11 +118,14 @@ int main(int argc, char **argv) {
             "t_ms,est_px,est_py,est_pz,est_yaw,gt_px,gt_py,gt_pz,gt_yaw,gnss_applied,"
             "P00,P01,P02,P11,P12,P22,nis_baro,nis_gnss_x\n");
 
-    char line[512];
-    if (!fgets(line, sizeof(line), fin)) {
-        fclose(fin);
-        fclose(fout);
-        return 1;
+    {
+        char header[512];
+        if (!fgets(header, sizeof(header), fin)) {
+            fprintf(stderr, "Error: empty input CSV '%s'\n", in_path);
+            fclose(fin);
+            fclose(fout);
+            return 1;
+        }
     }
 
     /* Tuned continuous process noise densities (Q):
@@ -275,70 +144,106 @@ int main(int argc, char **argv) {
     const float R_gnss_z  = 2.80f * 2.80f; /* 7.8400 m^2   */
     const float gate      = MAHALANOBIS_THRESH_1DOF;
 
-    /* Initialize baseline structure, then apply tuned warm-start initial covariance P0 */
-    ekf_init_baseline(&ekf);
-    {
-        int k_p0;
-        for (k_p0 = 0; k_p0 < 3; ++k_p0) {
-            ekf.D[IDX_DP_X + k_p0]  = 0.10f;    /* [m^2]         */
-            ekf.D[IDX_DV_X + k_p0]  = 0.01f;    /* [(m/s)^2]     */
-            ekf.D[IDX_DTH_X + k_p0] = 1.0e-4f;  /* [rad^2]       */
-            ekf.D[IDX_DBA_X + k_p0] = 5.0e-5f;  /* [(m/s^2)^2]   */
-            ekf.D[IDX_DBG_X + k_p0] = 2.0e-5f;  /* [(rad/s)^2]   */
-        }
+    int input_rejected = 0;
+    int sensor_rejected = 0;
+    csv_frame_t frame0, frame1, cur;
+    bool has_frame0 = read_next_valid_frame(fin, &frame0, &input_rejected, &sensor_rejected);
+    bool has_frame1 = has_frame0 ? read_next_valid_frame(fin, &frame1, &input_rejected, &sensor_rejected) : false;
+
+    if (!has_frame0) {
+        fprintf(stderr, "Error: no valid rows in '%s'\n", in_path);
+        fclose(fin);
+        fclose(fout);
+        return 1;
     }
-    ekf15_buf_init(&delay_buf);
+
+    /* Role 5 #3: Full soft-reset / init path without hardcoded initial velocity.
+     * Estimate v0_ned = (p1_ned - p0_ned) / dt from first 2 frames when valid;
+     * otherwise safely fall back to [0, 0, 0] with looser P0_vel = 1.0 (m/s)^2.
+     * P0_ba and P0_bg raised to 1.0e-4f to align with Role 3 EKF_D_MIN floor. */
+    {
+        const ekf_scalar_t p0_enu[3] = { frame0.gt_px, frame0.gt_py, frame0.gt_pz };
+        ekf_scalar_t p0_ned[3];
+        ekf_scalar_t v0_ned[3] = { 0.0f, 0.0f, 0.0f };
+        bool vel_estimated = false;
+        ekf_scalar_t d_init[ERR_DIM];
+        int k;
+
+        ekf_enu_to_ned(p0_enu, p0_ned);
+
+        if (has_frame1) {
+            const ekf_scalar_t p1_enu[3] = { frame1.gt_px, frame1.gt_py, frame1.gt_pz };
+            ekf_scalar_t p1_ned[3];
+            float dt_init = (frame1.t_ms - frame0.t_ms) * 1.0e-3f;
+            if (!(dt_init > 1.0e-5f)) {
+                dt_init = frame0.dt;
+            }
+            ekf_enu_to_ned(p1_enu, p1_ned);
+            if (isfinite((double)dt_init) && dt_init > 1.0e-5f) {
+                ekf_scalar_t vx = (p1_ned[0] - p0_ned[0]) / dt_init;
+                ekf_scalar_t vy = (p1_ned[1] - p0_ned[1]) / dt_init;
+                ekf_scalar_t vz = (p1_ned[2] - p0_ned[2]) / dt_init;
+                if (isfinite((double)vx) && isfinite((double)vy) && isfinite((double)vz)) {
+                    v0_ned[0] = vx;
+                    v0_ned[1] = vy;
+                    v0_ned[2] = vz;
+                    vel_estimated = true;
+                }
+            }
+        }
+
+        for (k = 0; k < 3; ++k) {
+            d_init[IDX_DP_X  + k] = 0.10f;                         /* [m^2]         */
+            d_init[IDX_DV_X  + k] = vel_estimated ? 0.01f : 1.0f;  /* [(m/s)^2]     */
+            d_init[IDX_DTH_X + k] = 1.0e-4f;                       /* [rad^2]       */
+            d_init[IDX_DBA_X + k] = 1.0e-4f;                       /* [(m/s^2)^2]   */
+            d_init[IDX_DBG_X + k] = 1.0e-4f;                       /* [(rad/s)^2]   */
+        }
+
+        ekf_system_reset_init(&ekf, &delay_buf, p0_ned, v0_ned,
+                              ekf_yaw_enu_to_ned(frame0.gt_yaw), d_init);
+    }
 
     int step_count = 0;
     int gnss_total = 0;
     int gnss_accepted = 0;
     int nan_inf_count = 0;
+    int predict_rejected = 0;
+    int max_replay_steps = 0;
+    int total_replay_steps = 0;
     double sq_err_3d = 0.0;
     double sq_err_z  = 0.0;
+    double sq_err_yaw = 0.0;
 
-    float t_ms, dt, ax, ay, az, wz;
-    int baro_valid, mag_valid, gnss_valid;
-    float baro_z, mag_yaw, gnss_ts_ms, gnss_x, gnss_y, gnss_z;
-    float gt_px, gt_py, gt_pz, gt_yaw;
-
-    while (fgets(line, sizeof(line), fin)) {
-        int parsed = sscanf(
-            line,
-            "%f,%f,%f,%f,%f,%f,%d,%f,%d,%f,%d,%f,%f,%f,%f,%f,%f,%f,%f",
-            &t_ms, &dt, &ax, &ay, &az, &wz,
-            &baro_valid, &baro_z, &mag_valid, &mag_yaw,
-            &gnss_valid, &gnss_ts_ms, &gnss_x, &gnss_y, &gnss_z,
-            &gt_px, &gt_py, &gt_pz, &gt_yaw
-        );
-        if (parsed != 19) continue;
-
-        /* Initialize nominal state on first frame (ENU -> NED) */
-        if (step_count == 0) {
-            ekf.x_nom.p[0] = gt_px;
-            ekf.x_nom.p[1] = gt_py;
-            ekf.x_nom.p[2] = -gt_pz;
-            ekf.x_nom.v[0] = 0.0f;
-            ekf.x_nom.v[1] = 6.0f;
-            ekf.x_nom.v[2] = -0.5f;
-            ekf.x_nom.q[0] = cosf(0.5f * gt_yaw);
-            ekf.x_nom.q[1] = 0.0f;
-            ekf.x_nom.q[2] = 0.0f;
-            ekf.x_nom.q[3] = sinf(0.5f * gt_yaw);
-            ekf.x_nom.ba[0] = 0.0f; ekf.x_nom.ba[1] = 0.0f; ekf.x_nom.ba[2] = 0.0f;
-            ekf.x_nom.bg[0] = 0.0f; ekf.x_nom.bg[1] = 0.0f; ekf.x_nom.bg[2] = 0.0f;
+    int preloaded_idx = 0;
+    for (;;) {
+        if (preloaded_idx == 0) {
+            cur = frame0;
+            preloaded_idx = 1;
+        } else if (preloaded_idx == 1 && has_frame1) {
+            cur = frame1;
+            preloaded_idx = 2;
+        } else {
+            if (!read_next_valid_frame(fin, &cur, &input_rejected, &sensor_rejected)) {
+                break;
+            }
         }
 
         float nis_baro = -1.0f;
         float nis_gnss_x = -1.0f;
+        bool gnss_applied = false;
+        int replay_steps = 0;
 
         /* 1. Snapshot state into ring buffer, then run Predict (Role 1) + Thornton (Role 3) */
-        ekf15_buf_push(&delay_buf, t_ms, &ekf, ax, ay, az, wz, dt,
-                       baro_valid, baro_z, mag_valid, mag_yaw);
-        step_predict_and_thornton(&ekf, ax, ay, az, wz, dt, &noise);
+        ekf15_buf_push(&delay_buf, cur.t_ms, &ekf, cur.ax, cur.ay, cur.az, cur.wz, cur.dt,
+                       cur.baro_valid, cur.baro_z, cur.mag_valid, cur.mag_yaw);
+        if (!step_predict_and_thornton(&ekf, cur.ax, cur.ay, cur.az, cur.wz, cur.dt, &noise)) {
+            predict_rejected++;
+        }
 
         /* 2. Barometer scalar update (NED: baro_ned = -baro_z) */
-        if (baro_valid == 1) {
-            float baro_ned = -baro_z;
+        if (cur.baro_valid == 1) {
+            float baro_ned = -cur.baro_z;
             float y_baro = baro_ned - ekf.x_nom.p[2];
             if (ekf_bridge_bierman_scalar_update_sparse(
                     &ekf, IDX_DP_Z, y_baro, R_baro, gate, &nis_baro)) {
@@ -346,80 +251,105 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* 3. Magnetometer yaw scalar update (dth_z) */
-        if (mag_valid == 1) {
+        /* 3. Magnetometer yaw scalar update (dth_z, ENU yaw -> NED yaw) */
+        if (cur.mag_valid == 1) {
             float est_yaw_now = quat_to_yaw(ekf.x_nom.q);
-            float y_yaw = wrap_pi(mag_yaw - est_yaw_now);
+            float y_yaw = wrap_pi(ekf_yaw_enu_to_ned(cur.mag_yaw) - est_yaw_now);
             if (ekf_bridge_bierman_scalar_update_sparse(
                     &ekf, IDX_DTH_Z, y_yaw, R_mag, gate, NULL)) {
                 ekf_inject_and_reset(&ekf);
             }
         }
 
-        /* 4. Delayed GNSS (X, Y, Z) scalar update with rewind & replay */
-        bool gnss_applied = false;
-        if (gnss_valid == 1) {
+        /* 4. Delayed GNSS (E, N, D) scalar update with rewind & replay */
+        if (cur.gnss_valid == 1) {
             gnss_total++;
-            gnss_applied = apply_delayed_gnss_15dof(
+            gnss_applied = apply_delayed_gnss_15dof_ex(
                 &delay_buf, &ekf, &noise,
-                gnss_ts_ms, gnss_x, gnss_y, gnss_z,
-                R_gnss_xy, R_gnss_z, R_baro, R_mag, gate, &nis_gnss_x
+                cur.gnss_ts_ms, cur.gnss_x, cur.gnss_y, cur.gnss_z,
+                R_gnss_xy, R_gnss_z, R_baro, R_mag, gate, &nis_gnss_x, &replay_steps
             );
             if (gnss_applied) {
                 gnss_accepted++;
+                total_replay_steps += replay_steps;
+                if (replay_steps > max_replay_steps) {
+                    max_replay_steps = replay_steps;
+                }
             }
         }
 
         /* 5. Reconstruct P = U*D*U^T and convert output back to ENU (+Z up) */
         ekf_udu_to_packed(ekf.U, ekf.D, P_packed);
 
-        float est_px  = ekf.x_nom.p[0];
-        float est_py  = ekf.x_nom.p[1];
-        float est_pz  = -ekf.x_nom.p[2]; /* NED -> ENU */
-        float est_yaw = quat_to_yaw(ekf.x_nom.q);
+        {
+            ekf_scalar_t p_enu[3];
+            ekf_ned_to_enu(ekf.x_nom.p, p_enu);
+            float est_px  = p_enu[0];
+            float est_py  = p_enu[1];
+            float est_pz  = p_enu[2];
+            float est_yaw = ekf_yaw_ned_to_enu(quat_to_yaw(ekf.x_nom.q));
 
-        /* Position covariance in ENU: negating Z flips sign of P02 and P12 */
-        float P00 =  P_packed[U_IDX(IDX_DP_X, IDX_DP_X)];
-        float P01 =  P_packed[U_IDX(IDX_DP_X, IDX_DP_Y)];
-        float P02 = -P_packed[U_IDX(IDX_DP_X, IDX_DP_Z)];
-        float P11 =  P_packed[U_IDX(IDX_DP_Y, IDX_DP_Y)];
-        float P12 = -P_packed[U_IDX(IDX_DP_Y, IDX_DP_Z)];
-        float P22 =  P_packed[U_IDX(IDX_DP_Z, IDX_DP_Z)];
+            /* Position covariance in ENU: E = NED y, N = NED x, U = -NED z */
+            float P00 =  P_packed[U_IDX(IDX_DP_Y, IDX_DP_Y)];
+            float P01 =  P_packed[U_IDX(IDX_DP_X, IDX_DP_Y)];
+            float P02 = -P_packed[U_IDX(IDX_DP_Y, IDX_DP_Z)];
+            float P11 =  P_packed[U_IDX(IDX_DP_X, IDX_DP_X)];
+            float P12 = -P_packed[U_IDX(IDX_DP_X, IDX_DP_Z)];
+            float P22 =  P_packed[U_IDX(IDX_DP_Z, IDX_DP_Z)];
 
-        if (!isfinite(est_px) || !isfinite(est_py) || !isfinite(est_pz) ||
-            !isfinite(est_yaw) || !isfinite(P00) || !isfinite(P11) || !isfinite(P22)) {
-            nan_inf_count++;
+            if (!isfinite((double)est_px) || !isfinite((double)est_py) ||
+                !isfinite((double)est_pz) || !isfinite((double)est_yaw) ||
+                !isfinite((double)P00) || !isfinite((double)P11) ||
+                !isfinite((double)P22)) {
+                nan_inf_count++;
+            }
+
+            {
+                double ex = (double)est_px - (double)cur.gt_px;
+                double ey = (double)est_py - (double)cur.gt_py;
+                double ez = (double)est_pz - (double)cur.gt_pz;
+                double eyaw = (double)wrap_pi(est_yaw - cur.gt_yaw);
+                sq_err_3d  += ex * ex + ey * ey + ez * ez;
+                sq_err_z   += ez * ez;
+                sq_err_yaw += eyaw * eyaw;
+            }
+            step_count++;
+
+            fprintf(fout,
+                    "%.2f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%d,"
+                    "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.4f,%.4f\n",
+                    (double)cur.t_ms, (double)est_px, (double)est_py, (double)est_pz,
+                    (double)est_yaw, (double)cur.gt_px, (double)cur.gt_py, (double)cur.gt_pz,
+                    (double)cur.gt_yaw, gnss_applied ? 1 : 0,
+                    (double)P00, (double)P01, (double)P02, (double)P11, (double)P12,
+                    (double)P22, (double)nis_baro, (double)nis_gnss_x);
         }
-
-        double ex = (double)est_px - (double)gt_px;
-        double ey = (double)est_py - (double)gt_py;
-        double ez = (double)est_pz - (double)gt_pz;
-        sq_err_3d += ex * ex + ey * ey + ez * ez;
-        sq_err_z  += ez * ez;
-        step_count++;
-
-        fprintf(fout,
-                "%.2f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%d,"
-                "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.4f,%.4f\n",
-                t_ms, est_px, est_py, est_pz, est_yaw,
-                gt_px, gt_py, gt_pz, gt_yaw, gnss_applied ? 1 : 0,
-                P00, P01, P02, P11, P12, P22, nis_baro, nis_gnss_x);
     }
 
     fclose(fin);
     fclose(fout);
 
     if (step_count > 0) {
-        double rmse_3d = sqrt(sq_err_3d / (double)step_count);
-        double rmse_z  = sqrt(sq_err_z / (double)step_count);
+        double rmse_3d  = sqrt(sq_err_3d / (double)step_count);
+        double rmse_z   = sqrt(sq_err_z / (double)step_count);
+        double rmse_yaw = sqrt(sq_err_yaw / (double)step_count) * 57.29577951308232;
+        uint32_t clamps = ekf_bridge_get_clamp_count();
+        bool err_clamp  = ekf_bridge_get_error_clamp();
 
-        printf("=== UNIFIED 15-STATE ES-EKF PIPELINE SUMMARY ===\n");
+        printf("=== UNIFIED 15-STATE ES-EKF PIPELINE SUMMARY (v2) ===\n");
         printf("Input CSV                 : %s\n", in_path);
         printf("Output CSV                : %s\n", out_path);
         printf("Total IMU Steps Processed : %d\n", step_count);
         printf("GNSS Packets Accepted     : %d / %d\n", gnss_accepted, gnss_total);
         printf("3D Position RMSE          : %.4f m\n", rmse_3d);
         printf("Altitude (Z) RMSE         : %.4f m\n", rmse_z);
+        printf("Yaw RMSE                  : %.4f deg\n", rmse_yaw);
+        printf("IMU Samples Rejected      : %d (CSV non-finite: %d rows, %d sensors)\n",
+               predict_rejected, input_rejected, sensor_rejected);
+        printf("Role 3 D-Clamp Status     : count=%lu, error_clamp=%d\n",
+               (unsigned long)clamps, err_clamp ? 1 : 0);
+        printf("Delayed GNSS Replay Depth : max=%d steps/burst (cap=%d), total=%d replayed steps\n",
+               max_replay_steps, EKF15_BUF_CAP, total_replay_steps);
         printf("NaN/Inf Samples Detected  : %d\n", nan_inf_count);
 
         if (nan_inf_count > 0 || !isfinite(rmse_3d) || !isfinite(rmse_z)) {
