@@ -7,7 +7,7 @@
 #define S3_U_UPPER_SIZE 105
 #define S3_NOISE_DIM    12
 #define S3_U_IDX(r, c)  ((((c) * ((c) - 1)) / 2) + (r)) /* r < c */
-#define S3_D_MIN        1.5e-5
+#define S3_D_MIN        1.0e-4
 
 void s4_u120_to_u105(const ekf_scalar_t u120[U_UPPER_SIZE], ekf_scalar_t u105[S3_U_UPPER_SIZE]);
 void s4_u105_to_u120(const ekf_scalar_t u105[S3_U_UPPER_SIZE], ekf_scalar_t u120[U_UPPER_SIZE]);

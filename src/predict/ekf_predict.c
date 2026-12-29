@@ -30,13 +30,18 @@ void ekf_skew(const ekf_scalar_t u[3], ekf_scalar_t S[9])
     S[6] = -u[1];  S[7] = u[0];   S[8] = ZERO;
 }
 
-/* Hamilton product, scalar first: r = p (x) q. */
+/* Hamilton product, scalar first: r = p (x) q. Computed into a local copy first,
+ * so calls such as ekf_quat_mul(q, dq, q) are safe. */
 void ekf_quat_mul(const ekf_scalar_t p[4], const ekf_scalar_t q[4], ekf_scalar_t r[4])
 {
-    r[0] = p[0] * q[0] - p[1] * q[1] - p[2] * q[2] - p[3] * q[3];
-    r[1] = p[0] * q[1] + p[1] * q[0] + p[2] * q[3] - p[3] * q[2];
-    r[2] = p[0] * q[2] - p[1] * q[3] + p[2] * q[0] + p[3] * q[1];
-    r[3] = p[0] * q[3] + p[1] * q[2] - p[2] * q[1] + p[3] * q[0];
+    const ekf_scalar_t r0 = p[0] * q[0] - p[1] * q[1] - p[2] * q[2] - p[3] * q[3];
+    const ekf_scalar_t r1 = p[0] * q[1] + p[1] * q[0] + p[2] * q[3] - p[3] * q[2];
+    const ekf_scalar_t r2 = p[0] * q[2] - p[1] * q[3] + p[2] * q[0] + p[3] * q[1];
+    const ekf_scalar_t r3 = p[0] * q[3] + p[1] * q[2] - p[2] * q[1] + p[3] * q[0];
+    r[0] = r0;
+    r[1] = r1;
+    r[2] = r2;
+    r[3] = r3;
 }
 
 /* Rotation matrix body -> NED, row-major. */
@@ -48,15 +53,24 @@ void ekf_quat_to_rot(const ekf_scalar_t q[4], ekf_scalar_t R[9])
     R[6] = TWO * (x * z - w * y);       R[7] = TWO * (y * z + w * x);       R[8] = ONE - TWO * (x * x + y * y);
 }
 
-/* q <- q * (3 - |q|^2) / 2. Taylor approximation of 1/sqrt(|q|^2) around 1. */
-void ekf_quat_normalize_taylor(ekf_scalar_t q[4])
+/* q <- q * (3 - |q|^2) / 2. Taylor approximation of 1/sqrt(|q|^2) around 1.
+ * Valid only for |q|^2 in (0, 3); inside that range the scale is positive. The accepted window
+ * is narrower (EKF_QNORM2_MIN..MAX) because the approximation is poor near its ends.
+ * The test is written so that a NaN fails it. */
+ekf_status_t ekf_quat_normalize_taylor(ekf_scalar_t q[4])
 {
     const ekf_scalar_t norm2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
-    const ekf_scalar_t scale = HALF * (THREE - norm2);
+    ekf_scalar_t scale;
     int i;
+
+    if (!((norm2 >= EKF_QNORM2_MIN) && (norm2 <= EKF_QNORM2_MAX))) {
+        return EKF_PREDICT_BAD_QUAT;
+    }
+    scale = HALF * (THREE - norm2);
     for (i = 0; i < 4; i++) {
         q[i] *= scale;
     }
+    return EKF_PREDICT_OK;
 }
 
 /* Small rotation dtheta [rad] as a quaternion, without sin/cos. */
@@ -116,7 +130,13 @@ void ekf_init_baseline(es_ekf_t *ekf)
 
 /* Prediction steps                                                           */
 
-/* Step 1: subtract the estimated bias from the raw IMU reading. */
+/* Written so that NaN fails both comparisons: dt <= 0, NaN, Inf and spikes are rejected. */
+int ekf_dt_valid(ekf_scalar_t dt)
+{
+    return (dt >= EKF_DT_MIN) && (dt <= EKF_DT_MAX);
+}
+
+/* Step 2: subtract the estimated bias from the raw IMU reading. */
 static void remove_bias(const nominal_state_t *x, const ekf_scalar_t acc_m[3],
                         const ekf_scalar_t gyr_m[3], ekf_scalar_t acc[3], ekf_scalar_t gyr[3])
 {
@@ -127,25 +147,40 @@ static void remove_bias(const nominal_state_t *x, const ekf_scalar_t acc_m[3],
     }
 }
 
-/* Step 3a: A = -R [acc]x dt,  B = -R dt,  W = I - [gyr]x dt. */
+/* Step 5: A = -R [a]x dt,  B = -R dt,  W = I - S (+ S^2/2 for order 2),  S = [w dt]x.
+ * S^2 = (w dt)(w dt)^T - |w dt|^2 I. R, acc and gyr are the values BEFORE integration. */
 static void build_phi_from(const ekf_scalar_t R[9], const ekf_scalar_t acc[3],
                            const ekf_scalar_t gyr[3], ekf_scalar_t dt, ekf_phi_t *phi)
 {
-    ekf_scalar_t S_acc[9], S_gyr[9];
+    ekf_scalar_t S_acc[9], S_w[9], wdt[3];
     int r, c, k;
+#if EKF_QUAT_EXP_ORDER == 2
+    ekf_scalar_t angle2;
+#endif
 
+    for (k = 0; k < 3; k++) {
+        wdt[k] = gyr[k] * dt;
+    }
+#if EKF_QUAT_EXP_ORDER == 2
+    angle2 = wdt[0] * wdt[0] + wdt[1] * wdt[1] + wdt[2] * wdt[2];
+#endif
     ekf_skew(acc, S_acc);
-    ekf_skew(gyr, S_gyr);
+    ekf_skew(wdt, S_w);
     phi->dt = dt;
     for (r = 0; r < 3; r++) {
         for (c = 0; c < 3; c++) {
-            ekf_scalar_t R_Sacc = ZERO;   /* (R [acc]x)(r, c) */
+            ekf_scalar_t R_Sacc = ZERO;   /* (R [a]x)(r, c) */
+            ekf_scalar_t w_rc = ((r == c) ? ONE : ZERO) - S_w[3 * r + c];
             for (k = 0; k < 3; k++) {
                 R_Sacc += R[3 * r + k] * S_acc[3 * k + c];
             }
+#if EKF_QUAT_EXP_ORDER == 2
+            w_rc += HALF * (wdt[r] * wdt[c] - ((r == c) ? angle2 : ZERO));
+#endif
             phi->A[3 * r + c] = -R_Sacc * dt;
             phi->B[3 * r + c] = -R[3 * r + c] * dt;
-            phi->W[3 * r + c] = ((r == c) ? ONE : ZERO) - S_gyr[3 * r + c] * dt;
+            phi->W[3 * r + c] = w_rc;
+            phi->R[3 * r + c] = R[3 * r + c];
         }
     }
 }
@@ -173,45 +208,56 @@ static void integrate_position_velocity(nominal_state_t *x, const ekf_scalar_t R
     }
 }
 
-/* Step 4b + 5: rotate the attitude by gyr*dt, then re-normalize. */
-static void integrate_attitude(nominal_state_t *x, const ekf_scalar_t gyr[3], ekf_scalar_t dt)
+/* Step 4b: rotate the attitude by gyr*dt, then re-normalize. x->q changes only on success:
+ * a rotation spike, a NaN or a corrupted q is rejected. */
+static ekf_status_t integrate_attitude(nominal_state_t *x, const ekf_scalar_t gyr[3], ekf_scalar_t dt)
 {
-    ekf_scalar_t dtheta[3], dq[4], q_new[4];
+    ekf_scalar_t dtheta[3], dq[4], q_new[4], angle2 = ZERO;
+    ekf_status_t status;
     int i;
 
     for (i = 0; i < 3; i++) {
         dtheta[i] = gyr[i] * dt;
+        angle2 += dtheta[i] * dtheta[i];
+    }
+    if (!(angle2 <= EKF_DTHETA2_MAX)) {   /* written so that NaN fails */
+        return EKF_PREDICT_BAD_QUAT;
     }
     quat_from_small_angle(dtheta, dq);
     ekf_quat_mul(x->q, dq, q_new);
-    ekf_quat_normalize_taylor(q_new);
-    for (i = 0; i < 4; i++) {
-        x->q[i] = q_new[i];
+    status = ekf_quat_normalize_taylor(q_new);
+    if (status == EKF_PREDICT_OK) {
+        for (i = 0; i < 4; i++) {
+            x->q[i] = q_new[i];
+        }
     }
+    return status;
 }
 
-/* Step 4: biases stay constant during prediction. */
-static void integrate_nominal(nominal_state_t *x, const ekf_scalar_t R[9], const ekf_scalar_t acc[3],
-                              const ekf_scalar_t gyr[3], ekf_scalar_t dt)
+/* Step 4: all-or-nothing. The attitude goes first because only it can be rejected; position and
+ * velocity use R(q_{k-1}), so the order does not change the result. Biases stay constant. */
+static ekf_status_t integrate_nominal(nominal_state_t *x, const ekf_scalar_t R[9],
+                                      const ekf_scalar_t acc[3], const ekf_scalar_t gyr[3],
+                                      ekf_scalar_t dt)
 {
-    integrate_position_velocity(x, R, acc, dt);
-    integrate_attitude(x, gyr, dt);
+    const ekf_status_t status = integrate_attitude(x, gyr, dt);
+
+    if (status == EKF_PREDICT_OK) {
+        integrate_position_velocity(x, R, acc, dt);
+    }
+    return status;
 }
 
-/* Step 3b: Qd = diag(sigma^2) * dt. Diagonal only if accel noise is equal on all axes. */
-void ekf_build_qd(const ekf_noise_t *noise, ekf_scalar_t dt, ekf_scalar_t qd[ERR_DIM])
+/* qd = sigma^2 * dt per noise source (layout in ekf_predict.h).
+ * Thornton maps the accel noise through R, so this stays valid for non-isotropic noise too. */
+void ekf_build_qd(const ekf_noise_t *noise, ekf_scalar_t dt, ekf_scalar_t qd[NOISE_DIM])
 {
-    const ekf_scalar_t var_vel  = noise->sigma_acc * noise->sigma_acc * dt;
-    const ekf_scalar_t var_att  = noise->sigma_gyr * noise->sigma_gyr * dt;
-    const ekf_scalar_t var_bacc = noise->sigma_ba_rw * noise->sigma_ba_rw * dt;
-    const ekf_scalar_t var_bgyr = noise->sigma_bg_rw * noise->sigma_bg_rw * dt;
     int k;
     for (k = 0; k < 3; k++) {
-        qd[IDX_DP + k]  = ZERO;
-        qd[IDX_DV + k]  = var_vel;
-        qd[IDX_DTH + k] = var_att;
-        qd[IDX_DBA + k] = var_bacc;
-        qd[IDX_DBG + k] = var_bgyr;
+        qd[k]     = noise->sigma_acc * noise->sigma_acc * dt;
+        qd[3 + k] = noise->sigma_gyr * noise->sigma_gyr * dt;
+        qd[6 + k] = noise->sigma_ba_rw * noise->sigma_ba_rw * dt;
+        qd[9 + k] = noise->sigma_bg_rw * noise->sigma_bg_rw * dt;
     }
 }
 
@@ -224,26 +270,38 @@ void ekf_build_phi(const nominal_state_t *x, const ekf_scalar_t acc_m[3],
     build_phi_from(R, acc, gyr, dt, phi);
 }
 
-void ekf_predict_nominal(nominal_state_t *x, const ekf_scalar_t acc_m[3],
-                         const ekf_scalar_t gyr_m[3], ekf_scalar_t dt)
+ekf_status_t ekf_predict_nominal(nominal_state_t *x, const ekf_scalar_t acc_m[3],
+                                 const ekf_scalar_t gyr_m[3], ekf_scalar_t dt)
 {
     ekf_scalar_t acc[3], gyr[3], R[9];
+
+    if (!ekf_dt_valid(dt)) {
+        return EKF_PREDICT_BAD_DT;
+    }
     remove_bias(x, acc_m, gyr_m, acc, gyr);
     ekf_quat_to_rot(x->q, R);
-    integrate_nominal(x, R, acc, gyr, dt);
+    return integrate_nominal(x, R, acc, gyr, dt);
 }
 
-void ekf_predict(es_ekf_t *ekf, const ekf_scalar_t acc_m[3], const ekf_scalar_t gyr_m[3],
-                 ekf_scalar_t dt, const ekf_noise_t *noise,
-                 ekf_phi_t *phi_out, ekf_scalar_t qd_out[ERR_DIM])
+ekf_status_t ekf_predict(es_ekf_t *ekf, const ekf_scalar_t acc_m[3], const ekf_scalar_t gyr_m[3],
+                         ekf_scalar_t dt, const ekf_noise_t *noise,
+                         ekf_phi_t *phi_out, ekf_scalar_t qd_out[NOISE_DIM])
 {
     ekf_scalar_t acc[3], gyr[3], R[9];
+    ekf_status_t status;
 
-    remove_bias(&ekf->x_nom, acc_m, gyr_m, acc, gyr);     /* 1 */
-    ekf_quat_to_rot(ekf->x_nom.q, R);                     /* 2: R(q_{k-1}), shared by 3 and 4 */
-    build_phi_from(R, acc, gyr, dt, phi_out);             /* 3: before the state changes */
+    if (!ekf_dt_valid(dt)) {                                 /* 1 */
+        return EKF_PREDICT_BAD_DT;
+    }
+    remove_bias(&ekf->x_nom, acc_m, gyr_m, acc, gyr);        /* 2 */
+    ekf_quat_to_rot(ekf->x_nom.q, R);                        /* 3: R(q_{k-1}), used by 4 and 5 */
+    status = integrate_nominal(&ekf->x_nom, R, acc, gyr, dt);/* 4: all-or-nothing */
+    if (status != EKF_PREDICT_OK) {
+        return status;
+    }
+    build_phi_from(R, acc, gyr, dt, phi_out);                /* 5: pre-integration values */
     ekf_build_qd(noise, dt, qd_out);
-    integrate_nominal(&ekf->x_nom, R, acc, gyr, dt);      /* 4 + 5 */
+    return EKF_PREDICT_OK;
 }
 
 /* Sparse Phi_k helpers                                                       */
@@ -319,15 +377,16 @@ int ekf_phi_row_nz(const ekf_phi_t *phi, int i, int cols[EKF_PHI_MAX_NNZ],
 
 /* Reference covariance propagation                                           */
 
-/* For each row i:  t = P * (row i of Phi)^T,  then P'(i, j) = (Phi t)_j for j >= i.
- * Uses Phi's sparsity and P's symmetry: 1170 MAC instead of 6750. */
+/* Phi P Phi^T: for each row i,  t = P * (row i of Phi)^T,  then P'(i, j) = (Phi t)_j for j >= i.
+ * Uses Phi's sparsity and P's symmetry: 1170 MAC instead of 6750.
+ * Then adds G diag(qd) G^T: the velocity block is R diag(qd[0..2]) R^T, the rest is diagonal. */
 void ekf_cov_predict_packed(const ekf_scalar_t P_in[U_UPPER_SIZE], const ekf_phi_t *phi,
-                            const ekf_scalar_t qd[ERR_DIM], ekf_scalar_t P_out[U_UPPER_SIZE])
+                            const ekf_scalar_t qd[NOISE_DIM], ekf_scalar_t P_out[U_UPPER_SIZE])
 {
     int cols[EKF_PHI_MAX_NNZ];
     ekf_scalar_t vals[EKF_PHI_MAX_NNZ];
     ekf_scalar_t t[ERR_DIM], row[ERR_DIM];
-    int i, j, n, l, nnz;
+    int i, j, n, l, k, nnz;
 
     for (i = 0; i < ERR_DIM; i++) {
         for (l = 0; l < ERR_DIM; l++) {
@@ -347,7 +406,19 @@ void ekf_cov_predict_packed(const ekf_scalar_t P_in[U_UPPER_SIZE], const ekf_phi
                 P_out[U_IDX(i, j)] = row[j];
             }
         }
-        P_out[U_IDX(i, i)] += qd[i];
+    }
+
+    for (i = 0; i < 3; i++) {                      /* velocity block: R diag(qd) R^T */
+        for (j = i; j < 3; j++) {
+            ekf_scalar_t q_ij = ZERO;
+            for (k = 0; k < 3; k++) {
+                q_ij += phi->R[3 * i + k] * qd[k] * phi->R[3 * j + k];
+            }
+            P_out[U_IDX(IDX_DV + i, IDX_DV + j)] += q_ij;
+        }
+        P_out[U_IDX(IDX_DTH + i, IDX_DTH + i)] += qd[3 + i];
+        P_out[U_IDX(IDX_DBA + i, IDX_DBA + i)] += qd[6 + i];
+        P_out[U_IDX(IDX_DBG + i, IDX_DBG + i)] += qd[9 + i];
     }
 }
 
@@ -359,7 +430,9 @@ void ekf_udu_to_packed(const ekf_scalar_t U[U_UPPER_SIZE], const ekf_scalar_t D[
         for (i = 0; i <= j; i++) {
             ekf_scalar_t sum = ZERO;
             for (k = j; k < ERR_DIM; k++) {   /* U is upper triangular: terms with k < j are 0 */
-                sum += U[U_IDX(i, k)] * D[k] * U[U_IDX(j, k)];
+                const ekf_scalar_t u_ik = (i == k) ? ONE : U[U_IDX(i, k)];
+                const ekf_scalar_t u_jk = (j == k) ? ONE : U[U_IDX(j, k)];
+                sum += u_ik * D[k] * u_jk;
             }
             P[U_IDX(i, j)] = sum;
         }

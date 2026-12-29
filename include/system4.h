@@ -27,6 +27,7 @@
 #include "ekf_fixed_trig.h"
 #include "ekf_fixed_types.h"
 #include "ekf_s4_models.h"
+#include "s4_s3emu.h"
 
 /* ======================================================================== *
  * 1. BEST CONFIGURATION  (PROPOSED, selected and checked by system4_proof)
@@ -101,5 +102,26 @@ typedef struct {
 
 extern const s4_dut_t S4_DUT_STUDY;    /* System 4 study pipeline (reference DUT)        */
 extern const s4_dut_t S4_DUT_TEMPLATE; /* skeleton: stages are TODO stubs -> must FAIL   */
+
+/* ======================================================================== *
+ * 4. USULAN TIPE ap_fixed UNTUK KODE ROLE 3 (ekf_types_v2.h, domain fisik tim)
+ *    MEASURED dengan tools/s4_team_audit.c pada flight_input.csv integrasi.
+ *    Konfigurasi lengkap: s3emu_cfg_proposal() di src/team/s4_s3emu.c.
+ *
+ *    tipe        System_3 v2.1                usulan Role 4
+ *    ekf_err_t   ap_fixed<18,5,TRN,SAT>       ap_fixed<18,5,RND,SAT>
+ *    ekf_u_t     ap_fixed<18,5,TRN,SAT>       ap_fixed<24,6,RND,SAT>   (juga workspace W)
+ *    ekf_d_t     ap_fixed<27,9,TRN,SAT>       ap_fixed<27,8,RND,SAT>
+ *    ekf_acc_t   ap_fixed<48,16,TRN,SAT>      tetap
+ *    ekf_inv_t   ap_fixed<32,18,TRN,SAT>      ap_fixed<32,15,RND,SAT>, pembagi TIDAK dipotong
+ *    ekf_dyn_t   (tidak ada, pakai err)       ap_fixed<27,5,RND,SAT>   dt, R_q, a, w, blok Phi
+ *    S_max       (tidak ada)                  s = 2^{1,-4,-5,-7,-11} untuk p, v, th, ba, bg
+ *
+ *    Aturan memilih S_max (lihat docs/ROLE4_AUDIT_PRE_RTL.md):
+ *      (a) |dx_n| dan |y_n| yang diterima < 16       (rentang ekf_err_t)
+ *      (b) 16^2 > gamma * S_n,maks                   (outlier yang tersaturasi tetap ditolak)
+ *      (c) q_d_n >= ~20 LSB ekf_d_t                  (tidak underflow)
+ *      (d) D_n,maks < 2^(I_d - 1) dengan headroom    (tidak saturasi)
+ * ======================================================================== */
 
 #endif /* SYSTEM4_H */
